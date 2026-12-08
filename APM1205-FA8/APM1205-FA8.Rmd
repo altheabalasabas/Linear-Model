@@ -1,0 +1,395 @@
+---
+title: "Formative Assessment 8: Regression Diagnostics and Multicollinearity"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 7, fig.height = 5, fig.align = "center")
+library(car); library(lmtest); library(sandwich); library(MASS)
+library(corrplot); library(readxl); library(knitr)
+```
+
+# I. Model Specification and Preliminary Assessment
+
+## 1. Data and the selected FA7 model
+
+Dataset: Concrete Compressive Strength (UCI Machine Learning Repository, https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength).
+The response is compressive strength (MPa); the eight explanatory variables are Cement, Blast Furnace Slag, Fly Ash, Water, Superplasticizer, Coarse Aggregate, Fine Aggregate and Age.
+
+```{r data}
+# Option A: put Concrete_Data.xls in the same folder as this file (preferred).
+# Option B: the code below downloads it from UCI.
+xls <- "Concrete_Data.xls"
+if (!file.exists(xls)) {
+  zipf <- tempfile(fileext = ".zip")
+  download.file("https://archive.ics.uci.edu/static/public/165/concrete+compressive+strength.zip",
+                zipf, mode = "wb")
+  unzip(zipf, files = "Concrete_Data.xls", exdir = ".")
+}
+concrete <- as.data.frame(read_excel(xls))
+names(concrete) <- c("Cement","Slag","FlyAsh","Water","Superplasticizer",
+                     "CoarseAgg","FineAgg","Age","Strength")
+str(concrete)
+colSums(is.na(concrete))
+n <- nrow(concrete)
+```
+
+```{r fa7-model}
+# >>>>> EDIT THIS: the exact formula of your final FA7 model <<<<<
+# Default below = all eight predictors. Replace it with your FA7 selection,
+# e.g. Strength ~ Cement + Slag + FlyAsh + Water + Superplasticizer + Age
+fa7_formula <- Strength ~ Cement + Slag + FlyAsh + Water + Superplasticizer +
+                          CoarseAgg + FineAgg + Age
+```
+
+**Selected FA7 model:** `r deparse(fa7_formula)` (selected in FA7 using all-subsets/BMA; those procedures are not repeated here).
+
+## 2. Re-estimation on the complete dataset
+
+```{r fit}
+fit <- lm(fa7_formula, data = concrete)
+s <- summary(fit)
+p <- length(coef(fit))   # number of parameters (k + 1)
+kable(round(s$coefficients, 4), caption = "Coefficients and standard errors")
+tibble_stats <- data.frame(R2 = s$r.squared, Adj_R2 = s$adj.r.squared,
+                           Residual_SE = s$sigma, df = s$df[2], n = n, p = p)
+kable(round(tibble_stats, 4), caption = "Model summary")
+```
+
+## 3. Estimated regression equation
+
+```{r equation, results='asis'}
+b <- coef(fit)
+terms <- paste0(ifelse(b[-1] >= 0, " + ", " - "), abs(round(b[-1], 4)), "·", names(b)[-1])
+cat("$$\\widehat{Strength} = ", round(b[1], 4), paste(terms, collapse = ""), "$$")
+```
+
+## 4. Why diagnostics?
+
+Least-squares estimates, standard errors, t/F tests and confidence intervals are only trustworthy when the model's assumptions hold (linearity, independent errors with constant variance, approximately normal errors, no overly influential observations, and no severe collinearity). Diagnostics check these assumptions, reveal observations that single-handedly drive the fit, and show where the model must be modified before conclusions are drawn.
+
+---
+
+# II. Unusual and Influential Observations
+
+Thresholds (n = `r n`, p = `r p` parameters):
+
+| Measure | Cutoff |
+|---|---|
+| Hat-value | > 2p/n (moderate), > 3p/n (strong) |
+| Studentized residual | abs > 2 (and Bonferroni test) |
+| Cook's D | > 4/(n − p) |
+| DFFITS | abs > 2·sqrt(p/n) |
+| DFBETAS | abs > 2/sqrt(n) |
+| COVRATIO | abs(COVRATIO − 1) > 3p/n |
+
+```{r influence-measures}
+h    <- hatvalues(fit)
+rs   <- rstudent(fit)
+cd   <- cooks.distance(fit)
+dff  <- dffits(fit)
+dfb  <- dfbetas(fit)
+cvr  <- covratio(fit)
+
+cut <- list(h2 = 2*p/n, h3 = 3*p/n, rs = 2, cd = 4/(n-p),
+            dff = 2*sqrt(p/n), dfb = 2/sqrt(n), cvr = 3*p/n)
+
+flags <- data.frame(
+  obs = seq_len(n), hat = h, rstud = rs, cook = cd, dffits = dff, covratio = cvr,
+  hi_lev   = h > cut$h2,
+  outlier  = abs(rs) > cut$rs,
+  hi_cook  = cd > cut$cd,
+  hi_dffit = abs(dff) > cut$dff,
+  hi_dfbeta = apply(abs(dfb) > cut$dfb, 1, any),
+  hi_covr  = abs(cvr - 1) > cut$cvr
+)
+kable(data.frame(Measure = c("High leverage (>2p/n)", "Strong leverage (>3p/n)",
+                             "|Studentized resid| > 2", "Cook's D", "DFFITS",
+                             "Any DFBETAS", "COVRATIO"),
+                 Count = c(sum(flags$hi_lev), sum(h > cut$h3), sum(flags$outlier),
+                           sum(flags$hi_cook), sum(flags$hi_dffit),
+                           sum(flags$hi_dfbeta), sum(flags$hi_covr))),
+      caption = "Number of observations flagged by each measure")
+```
+
+## Hat-values (leverage)
+
+```{r hat-plot}
+plot(h, type = "h", ylab = "Hat-value", xlab = "Observation", main = "Leverage")
+abline(h = c(cut$h2, cut$h3), lty = 2, col = c("orange", "red"))
+```
+
+## Studentized residuals and Bonferroni outlier test
+
+```{r stud-plot}
+plot(rs, type = "h", ylab = "Studentized residual", xlab = "Observation")
+abline(h = c(-2, 2), lty = 2, col = "orange")
+outlierTest(fit)
+```
+
+## Cook's distance, DFFITS, DFBETAS, COVRATIO
+
+```{r influence-plots, fig.height=6}
+influenceIndexPlot(fit, vars = c("Cook", "studentized", "hat"), id = list(n = 5))
+influencePlot(fit, id = list(n = 5), main = "Influence plot (area ∝ Cook's D)")
+```
+
+```{r dffits-covratio, fig.height=4}
+par(mfrow = c(1, 2))
+plot(dff, type = "h", ylab = "DFFITS"); abline(h = c(-1, 1)*cut$dff, lty = 2, col = "red")
+plot(cvr, type = "h", ylab = "COVRATIO"); abline(h = 1 + c(-1, 1)*cut$cvr, lty = 2, col = "red")
+par(mfrow = c(1, 1))
+```
+
+```{r dfbetas, fig.height=8}
+dfbetasPlots(fit, id.n = 3, main = "DFBETAS")
+```
+
+## Flagged observations
+
+```{r flagged}
+# "Unusual X" = high leverage; "unusual Y" = large studentized residual;
+# "influential" = large Cook's D / DFFITS
+flags$type <- with(flags, ifelse(hi_lev & outlier, "high leverage + outlier",
+                          ifelse(hi_lev, "unusual X only (leverage)",
+                          ifelse(outlier, "unusual Y only (outlier)", "-"))))
+top <- flags[flags$hi_cook | flags$hi_dffit | abs(flags$rstud) > 3 | flags$hat > cut$h3, ]
+kable(round(top[order(-top$cook), c("obs","hat","rstud","cook","dffits","covratio")], 4),
+      caption = "Observations with large Cook's D / DFFITS / |rstud| > 3 / strong leverage")
+kable(as.data.frame(table(flags$type)), col.names = c("Type", "Count"))
+head(concrete[order(-cd), ], 10)   # inspect the raw data of the most influential cases
+```
+
+**Investigation and decision.** *(Write your interpretation here based on the output above.)* Check whether the flagged rows are data-entry errors (impossible values), legitimate extreme mixes (e.g., very high Age such as 365 days, or unusually high Superplasticizer/Cement), or simply influential. Concrete mixtures are real laboratory measurements, so extreme rows are usually legitimate and are **retained** unless there is evidence of error. State your justification.
+
+## Coefficients before and after removing flagged observations
+
+This is a *sensitivity analysis*, not a recommendation to delete.
+
+```{r sensitivity}
+drop_idx <- which(flags$hi_cook)       # change the rule if you prefer (e.g. Cook's D and |rstud|>2)
+fit_drop <- update(fit, data = concrete[-drop_idx, ])
+cmp <- data.frame(Full = coef(fit), Dropped = coef(fit_drop),
+                  Pct_change = 100 * (coef(fit_drop) - coef(fit)) / coef(fit))
+kable(round(cmp, 4), caption = paste("Coefficients: all data vs. excluding", length(drop_idx), "high-Cook's D observations"))
+kable(round(data.frame(Model = c("Full", "Dropped"),
+                       R2 = c(summary(fit)$r.squared, summary(fit_drop)$r.squared),
+                       Adj_R2 = c(summary(fit)$adj.r.squared, summary(fit_drop)$adj.r.squared),
+                       Sigma = c(summary(fit)$sigma, summary(fit_drop)$sigma))[, -1], 4),
+      caption = "Model statistics (rows: Full, Dropped)")
+```
+
+*(Interpret: if coefficients and conclusions barely change, the flagged points are not distorting the model, so keep them.)*
+
+---
+
+# III. Non-Normality and Nonconstant Error Variance
+
+## A. Non-normality of errors
+
+```{r normality, fig.height=4.5}
+par(mfrow = c(1, 2))
+qqPlot(fit, id = list(n = 3), ylab = "Studentized residuals", main = "Q-Q plot")
+hist(rs, breaks = 30, freq = FALSE, col = "grey85", main = "Studentized residuals", xlab = "")
+lines(density(rs), col = "blue", lwd = 2)
+curve(dnorm(x, mean(rs), sd(rs)), add = TRUE, col = "red", lty = 2)
+par(mfrow = c(1, 1))
+shapiro.test(rs)
+c(skewness = mean(rs^3) / mean(rs^2)^1.5, kurtosis = mean(rs^4) / mean(rs^2)^2)
+```
+
+*(Interpret: describe skewness, heavy tails or multimodality visible in the plots. With n ≈ 1030, the central limit theorem protects inference on the coefficients against mild non-normality, but skewed/heavy-tailed errors reduce the efficiency of OLS, make prediction intervals unreliable, and can signal that a transformation is needed. Shapiro–Wilk will reject for even small departures at this sample size, so rely on the plots.)*
+
+## B. Nonconstant error variance
+
+```{r heterosc, fig.height=4.5}
+plot(fitted(fit), rs, xlab = "Fitted values", ylab = "Studentized residuals",
+     main = "Residuals vs fitted"); abline(h = 0, lty = 2)
+lines(lowess(fitted(fit), rs), col = "red", lwd = 2)
+spreadLevelPlot(fit)
+ncvTest(fit)                   # Breusch–Pagan / Cook–Weisberg
+bptest(fit)                    # studentized Breusch–Pagan
+```
+
+*(Interpret: does the spread widen with the fitted values — the "fan" shape? If ncvTest/bptest are significant and the plots agree, error variance is not constant. Consequences: OLS remains unbiased but is no longer efficient, and the conventional standard errors, t tests and confidence intervals are biased/inaccurate.)*
+
+## C. Corrective approaches
+
+### 1. Response transformation
+
+```{r boxcox}
+boxCox(fit, lambda = seq(-0.5, 1.5, 0.05))
+pt <- powerTransform(fit); summary(pt)
+```
+
+```{r log-model}
+fit_log <- update(fit, log(Strength) ~ .)
+kable(round(summary(fit_log)$coefficients, 4), caption = "Model with log(Strength)")
+c(R2 = summary(fit_log)$r.squared, Adj_R2 = summary(fit_log)$adj.r.squared)
+```
+
+Recheck diagnostics after the transformation:
+
+```{r log-recheck, fig.height=4.5}
+rs_log <- rstudent(fit_log)
+par(mfrow = c(1, 2))
+qqPlot(fit_log, main = "Q-Q plot: log(Strength)")
+plot(fitted(fit_log), rs_log, xlab = "Fitted", ylab = "Studentized residuals",
+     main = "Residuals vs fitted: log(Strength)"); abline(h = 0, lty = 2)
+lines(lowess(fitted(fit_log), rs_log), col = "red", lwd = 2)
+par(mfrow = c(1, 1))
+spreadLevelPlot(fit_log)
+ncvTest(fit_log); shapiro.test(rs_log)
+```
+
+### 2. White (HC3) robust standard errors on the original model
+
+```{r hc3}
+ct_ols <- coeftest(fit)
+ct_hc3 <- coeftest(fit, vcov. = vcovHC(fit, type = "HC3"))
+kable(round(data.frame(Estimate = ct_ols[, 1], SE_OLS = ct_ols[, 2], SE_HC3 = ct_hc3[, 2],
+                       Ratio = ct_hc3[, 2] / ct_ols[, 2], p_OLS = ct_ols[, 4], p_HC3 = ct_hc3[, 4]), 4),
+      caption = "Conventional vs HC3 standard errors")
+```
+
+*(Interpret: compare the OLS and HC3 standard errors and whether any conclusion changes. Compare the log-model's diagnostics to the original and decide whether the transformation improved the fit. Note coefficients of the log model are interpreted as approximate percentage changes in strength.)*
+
+---
+
+# IV. Diagnosing Nonlinearity
+
+## Component-plus-residual plots
+
+```{r crplots, fig.height=9, fig.width=8}
+crPlots(fit, smooth = list(smoother = loessLine, span = 0.7), layout = c(3, 3))
+```
+
+*(Interpret per variable: compare the linear fit (dashed) and the LOWESS curve (solid). Age is expected to show a clear monotone nonlinear (concave/saturating) pattern; others may be roughly linear. Say which are monotone vs. nonmonotone.)*
+
+## Leakage effect and CERES plots
+
+Because several concrete ingredients are strongly related (e.g., Water–Superplasticizer, Cement–Slag), curvature in a CR plot can be partly *leaked* from another predictor's nonlinearity. CERES plots estimate the other predictors' nonlinear contributions rather than assuming them linear.
+
+```{r ceres, fig.height=9, fig.width=8}
+ceresPlots(fit, layout = c(3, 3))
+```
+
+*(Interpret: if a CERES plot shows curvature where the CR plot did not, or vice-versa, discuss leakage.)*
+
+## Modification
+
+```{r nonlinear-fit}
+# Edit based on the CR/CERES evidence. Default: log(Age) replaces Age (monotone saturating effect).
+# Add e.g. + I(Water^2) or poly(Water, 2) if the plots show curvature in Water.
+fit_mod <- update(fit, . ~ . - Age + log(Age))
+kable(round(summary(fit_mod)$coefficients, 4), caption = "Modified model")
+```
+
+```{r nonlinear-compare}
+anova_tab <- anova(fit, fit_mod)   # same df; compare RSS instead of an F test
+kable(round(data.frame(Model = c("Original", "Modified"),
+                       Adj_R2 = c(summary(fit)$adj.r.squared, summary(fit_mod)$adj.r.squared),
+                       Sigma = c(summary(fit)$sigma, summary(fit_mod)$sigma),
+                       AIC = c(AIC(fit), AIC(fit_mod)),
+                       BIC = c(BIC(fit), BIC(fit_mod)))[, -1], 3),
+      caption = "Original vs modified (rows: Original, Modified)")
+# If you add a polynomial term (nested), use anova(fit, fit_mod) for an F test.
+crPlots(fit_mod, smooth = list(smoother = loessLine, span = 0.7), layout = c(3, 3))
+```
+
+*(Interpret: does the CR curve for the modified term flatten to a line? Did Adj. R², sigma, AIC/BIC improve?)*
+
+---
+
+# V. Collinearity Analysis and PCA
+
+## A. Collinearity detection
+
+```{r corr}
+X <- concrete[, setdiff(names(concrete), "Strength")]
+kable(round(cor(X), 3), caption = "Correlation matrix of explanatory variables")
+corrplot(cor(X), method = "color", type = "upper", addCoef.col = "black", number.cex = 0.7,
+         tl.col = "black", tl.srt = 45)
+pairs(X, pch = ".", main = "Pairwise scatterplots", lower.panel = panel.smooth)
+```
+
+```{r vif}
+v <- vif(fit)
+kable(round(data.frame(VIF = v, sqrt_VIF = sqrt(v)), 3),
+      caption = "VIF and sqrt(VIF); rule of thumb VIF > 5–10 (sqrt > ~2–3.2) is a concern")
+```
+
+*(Interpret: which variables, if any, have problematic VIF. Typically Water, Superplasticizer, Cement, Slag, Fly Ash, and the aggregates are related through the mix design. If all VIFs are modest, say so; absence of the problem is a valid finding.)*
+
+## B. Principal Component Analysis
+
+```{r pca}
+Z <- scale(X)                                   # standardize
+ev <- eigen(cor(X))                             # eigen-decomposition of the correlation matrix
+eig <- data.frame(PC = paste0("PC", seq_along(ev$values)), Eigenvalue = ev$values,
+                  Proportion = ev$values / sum(ev$values),
+                  Cumulative = cumsum(ev$values / sum(ev$values)))
+eig_tab <- round(eig[, -1], 4); rownames(eig_tab) <- eig$PC
+kable(eig_tab, caption = "Eigenvalues and variance explained")
+rownames(ev$vectors) <- colnames(X); colnames(ev$vectors) <- eig$PC
+kable(round(ev$vectors, 3), caption = "Eigenvectors (loadings)")
+
+pca <- prcomp(X, scale. = TRUE)
+all.equal(abs(unname(pca$rotation)), abs(unname(ev$vectors)))   # sanity check
+screeplot(pca, type = "lines", main = "Scree plot"); abline(h = 1, lty = 2, col = "red")
+biplot(pca, cex = 0.6)
+```
+
+*(Interpret loadings: describe what each leading PC contrasts, e.g., PC1 maybe a Water/Superplasticizer vs aggregate/cement contrast. Choose how many PCs to retain: Kaiser eigenvalue > 1, scree elbow, or cumulative ≥ 80–90%. Smallest eigenvalues near 0 indicate near-linear dependencies; condition number sqrt(λmax/λmin) quantifies this.)*
+
+```{r cond}
+sqrt(max(ev$values) / min(ev$values))   # condition number
+```
+
+### Principal component regression
+
+```{r pcr}
+k <- sum(ev$values > 1)           # Kaiser rule; adjust as justified above
+scores <- as.data.frame(pca$x)
+pcr_data <- data.frame(Strength = concrete$Strength, scores)
+fit_pcr <- lm(Strength ~ ., data = pcr_data[, c("Strength", paste0("PC", 1:k))])
+fit_pcr_all <- lm(Strength ~ ., data = pcr_data)
+kable(round(summary(fit_pcr)$coefficients, 4), caption = paste("PCR with first", k, "components"))
+kable(round(data.frame(Model = c("Original OLS (selected predictors)", "PCR (k components)", "PCR (all 8 = OLS on all X)"),
+                       Adj_R2 = c(summary(fit)$adj.r.squared, summary(fit_pcr)$adj.r.squared,
+                                  summary(fit_pcr_all)$adj.r.squared),
+                       Sigma = c(summary(fit)$sigma, summary(fit_pcr)$sigma, summary(fit_pcr_all)$sigma))[, -1], 4),
+      row.names = FALSE)
+# Coefficients back-transformed to the standardized predictors:
+beta_z <- pca$rotation[, 1:k, drop = FALSE] %*% coef(fit_pcr)[-1]
+kable(round(beta_z, 4), caption = "PCR coefficients on the standardized predictors")
+```
+
+**Advantages of PCA/PCR:** components are orthogonal (VIF = 1), so coefficient estimates are stable; dimension is reduced; discarding low-variance components removes the near-dependencies that inflate variance.
+**Limitations:** components are linear mixtures that are hard to interpret; coefficients no longer describe the effect of a single ingredient; components are chosen by variance in X, not relevance to Strength (a low-variance PC can still predict Y); all original variables are still needed to compute the scores; results depend on standardization.
+
+---
+
+# VI. Overall Model Evaluation and Conclusions
+
+*(Write 1–2 concise paragraphs using YOUR results. Address each point.)*
+
+1. **Most important diagnostic problems:** *(e.g., nonlinearity in Age, heteroscedasticity, skewed residuals, collinearity — only those your output supports.)*
+2. **Does the original model satisfy the assumptions?** *(Cite specific tests/plots.)*
+3. **Did the remedies help?** *(Compare log(Strength), HC3, log(Age) via residual plots, Adj. R², AIC/BIC.)*
+4. **Recommendations and limitations:** *(Which model you recommend; note that the data come from many laboratory studies, observations may not be independent, and the model describes association, not causation.)*
+
+```{r session}
+sessionInfo()
+```
+
+# References
+
+Yeh, I-C. (1998). Modeling of strength of high-performance concrete using artificial neural networks. *Cement and Concrete Research*, 28(12), 1797–1808. Dataset: UCI Machine Learning Repository, https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength
+
+Fox, J., & Weisberg, S. (2019). *An R Companion to Applied Regression* (3rd ed.). Sage.
