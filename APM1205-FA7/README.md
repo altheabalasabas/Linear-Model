@@ -31,8 +31,8 @@ The assessment includes:
 
 ## Files
 
-* `FA7_Model_Selection.Rmd` - R Markdown source file
-* `FA7_Model_Selection.html` - Rendered statistical report
+* `APM1205-FA7.Rmd` - R Markdown source file
+* `APM1205-FA7.pdf` - Rendered statistical report
 * `Concrete_Data.xls` - Dataset
 
 ## Reproducing the Results
