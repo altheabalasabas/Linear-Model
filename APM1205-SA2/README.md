@@ -10,7 +10,7 @@ whether adding selected nonlinear terms improves the model.
 
 The main report is an R Markdown document:
 
--   `Linear_Models_SA2_fixed_v2.Rmd`
+-   `APM1205-SA2.Rmd`
 
 The document is configured to produce a PDF report with a table of
 contents and numbered sections.
