@@ -1,0 +1,669 @@
+---
+title: "Summative Assessment 2: Concrete Compressive Strength"
+subtitle: "APM1205 Linear Model"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    latex_engine: xelatex
+geometry: margin=1in
+fontsize: 11pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 5, dpi = 300)
+options(width = 100, scipen = 999)
+```
+
+# Introduction
+
+## Research problem and context
+
+Concrete is widely used in construction, and its compressive strength is an important measure of its performance. Strength is related to the proportions of the ingredients in a concrete mixture and the age of the concrete. This study uses multiple linear regression and related methods to examine how mixture components and age are associated with concrete compressive strength.
+
+The research question is: **How well can the compressive strength of concrete be explained and predicted using its mixture ingredients and age, and does allowing nonlinear effects improve the model?**
+
+The analysis uses the Concrete Compressive Strength dataset compiled by I-Cheng Yeh and hosted by the UCI Machine Learning Repository. It contains 1,030 observations, eight quantitative explanatory variables, and one continuous response variable. The UCI repository reports no missing attribute values and provides the dataset under a Creative Commons Attribution 4.0 license (Yeh, 1998).
+
+## Variables
+
+The response variable is concrete compressive strength, measured in megapascals (MPa). The explanatory variables are:
+
+| Variable | Description | Unit |
+|:--|:--|:--|
+| Cement | Cement quantity in the mixture | kg/m³ |
+| Slag | Blast furnace slag quantity | kg/m³ |
+| FlyAsh | Fly ash quantity | kg/m³ |
+| Water | Water quantity | kg/m³ |
+| Superplasticizer | Superplasticizer quantity | kg/m³ |
+| CoarseAgg | Coarse aggregate quantity | kg/m³ |
+| FineAgg | Fine aggregate quantity | kg/m³ |
+| Age | Age of concrete | days |
+
+The variables are relevant because they describe the mixture composition and curing age, factors that may be associated with the strength of concrete.
+
+# Data and preparation
+
+## Download and import
+
+The following code downloads the original UCI dataset. An internet connection is required the first time the document is knitted.
+
+```{r packages}
+required_packages <- c("readxl", "ggplot2", "dplyr", "tidyr", "knitr",
+                       "car", "lmtest", "sandwich", "MASS")
+new_packages <- required_packages[
+  !required_packages %in% rownames(installed.packages())
+]
+if (length(new_packages) > 0) {
+  install.packages(new_packages, repos = "https://cloud.r-project.org")
+}
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+```{r import-data}
+data_url <- paste0(
+  "https://archive.ics.uci.edu/static/public/165/",
+  "concrete+compressive+strength.zip"
+)
+zip_file <- tempfile(fileext = ".zip")
+data_dir <- tempfile()
+download.file(data_url, zip_file, mode = "wb", quiet = TRUE)
+unzip(zip_file, exdir = data_dir)
+
+excel_file <- list.files(data_dir, pattern = "\\.xls$", recursive = TRUE,
+                         full.names = TRUE, ignore.case = TRUE)[1]
+if (is.na(excel_file)) stop("The Excel dataset was not found in the downloaded ZIP file.")
+
+concrete <- readxl::read_excel(excel_file)
+concrete <- as.data.frame(concrete)
+
+# Rename columns by their documented order to avoid long source column names.
+if (ncol(concrete) != 9) stop("Expected 9 columns in the UCI dataset.")
+names(concrete) <- c("Cement", "Slag", "FlyAsh", "Water",
+                     "Superplasticizer", "CoarseAgg", "FineAgg",
+                     "Age", "Strength")
+
+str(concrete)
+dim(concrete)
+head(concrete)
+```
+
+## Training and validation partition
+
+A reproducible 50/50 split is created before model development. The training sample is used for exploration, diagnostics, selection, and specification. The validation sample is kept separate for evaluating the locked model.
+
+```{r split}
+set.seed(1205)
+train_id <- sample(seq_len(nrow(concrete)), size = floor(0.5 * nrow(concrete)))
+train <- concrete[train_id, ]
+valid <- concrete[-train_id, ]
+
+nrow(train)
+nrow(valid)
+```
+
+## Data quality and descriptive statistics
+
+```{r data-quality}
+missing_summary <- data.frame(
+  Variable = names(train),
+  Missing = vapply(train, function(x) sum(is.na(x)), numeric(1)),
+  Distinct = vapply(train, function(x) length(unique(x)), numeric(1))
+)
+knitr::kable(missing_summary, caption = "Missing observations and distinct values in the training sample")
+
+summary(train)
+```
+
+The original UCI repository indicates that the dataset has no missing attribute values. The table above checks the downloaded data directly. No observations are removed automatically. Any unusual values are investigated through plots and regression diagnostics rather than being deleted solely because they are extreme.
+
+```{r distributions, fig.cap="Distributions of the response and explanatory variables."}
+train_long <- tidyr::pivot_longer(train, cols = everything(),
+                                  names_to = "Variable", values_to = "Value")
+ggplot(train_long, aes(x = Value)) +
+  geom_histogram(bins = 30, color = "white") +
+  facet_wrap(~ Variable, scales = "free", ncol = 3) +
+  theme_minimal() +
+  labs(x = NULL, y = "Frequency")
+```
+
+```{r response-plot, fig.cap="Concrete compressive strength in the training sample."}
+ggplot(train, aes(x = Strength)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  theme_minimal() +
+  labs(x = "Compressive strength (MPa)", y = "Frequency")
+```
+
+## Relationships among variables
+
+```{r scatterplots, fig.cap="Relationships between compressive strength and each explanatory variable."}
+train_long_x <- tidyr::pivot_longer(
+  train, cols = -Strength, names_to = "Predictor", values_to = "Value"
+)
+ggplot(train_long_x, aes(x = Value, y = Strength)) +
+  geom_point(alpha = 0.45) +
+  geom_smooth(method = "loess", se = FALSE, color = "red") +
+  facet_wrap(~ Predictor, scales = "free_x", ncol = 3) +
+  theme_minimal() +
+  labs(x = "Explanatory variable", y = "Strength (MPa)")
+```
+
+```{r correlation}
+cor_matrix <- cor(train)
+knitr::kable(round(cor_matrix, 3), caption = "Pearson correlation matrix for all variables in the training sample")
+```
+
+## Preparation decisions
+
+All nine variables are quantitative, so they are retained in numeric form. Missing-value counts are checked before fitting models. The analysis does not standardize the variables for the main regression because the original units make coefficient interpretation more direct. Standardization is used only where needed for numerical diagnostics. The data are split once using a fixed seed, and the validation observations are not used to choose the model.
+
+# Part II. Initial multiple linear regression model
+
+The initial model includes all eight explanatory variables:
+
+\[
+Strength_i = \beta_0 + \beta_1 Cement_i + \beta_2 Slag_i +
+\beta_3 FlyAsh_i + \beta_4 Water_i + \beta_5 Superplasticizer_i +
+\beta_6 CoarseAgg_i + \beta_7 FineAgg_i + \beta_8 Age_i + \epsilon_i.
+\]
+
+```{r initial-model}
+full_model <- lm(Strength ~ ., data = train)
+summary(full_model)
+```
+
+```{r coefficient-table}
+coef_table <- as.data.frame(summary(full_model)$coefficients)
+coef_table$Term <- rownames(coef_table)
+rownames(coef_table) <- NULL
+knitr::kable(coef_table, digits = 4,
+             caption = "OLS coefficient estimates for the initial model")
+```
+
+The estimated coefficients describe the expected change in compressive strength associated with a one-unit increase in a predictor, holding the other predictors constant. A coefficient should be interpreted conditionally and in the predictor's stated unit. The intercept is the fitted strength when every predictor is zero; this may not represent a practically realistic mixture.
+
+```{r model-fit}
+initial_fit <- summary(full_model)
+fit_table <- data.frame(
+  R_squared = initial_fit$r.squared,
+  Adjusted_R_squared = initial_fit$adj.r.squared,
+  Residual_SE = initial_fit$sigma,
+  F_statistic = unname(initial_fit$fstatistic[1]),
+  F_df1 = unname(initial_fit$fstatistic[2]),
+  F_df2 = unname(initial_fit$fstatistic[3]),
+  F_p_value = pf(initial_fit$fstatistic[1],
+                 initial_fit$fstatistic[2],
+                 initial_fit$fstatistic[3],
+                 lower.tail = FALSE)
+)
+knitr::kable(fit_table, digits = 4,
+             caption = "Overall fit statistics for the initial model")
+```
+
+The R-squared value describes the proportion of variation in training-sample strength explained by the fitted model. Adjusted R-squared accounts for the number of predictors. The overall F-test evaluates whether the explanatory variables, considered jointly, provide evidence of a linear association with the response. These measures describe fit in the training data and do not by themselves establish predictive performance on new observations.
+
+# Part III. Diagnostics I: unusual and influential observations
+
+```{r influence-measures}
+n <- nrow(train)
+p <- length(coef(full_model))
+diag_data <- data.frame(
+  Row = seq_len(n),
+  Studentized = rstudent(full_model),
+  Leverage = hatvalues(full_model),
+  Cooks_D = cooks.distance(full_model),
+  DFFITS = dffits(full_model)
+)
+diag_data$High_Studentized <- abs(diag_data$Studentized) > 3
+diag_data$High_Leverage <- diag_data$Leverage > 2 * p / n
+diag_data$High_Cooks <- diag_data$Cooks_D > 4 / n
+diag_data$High_DFFITS <- abs(diag_data$DFFITS) > 2 * sqrt(p / n)
+
+influence_summary <- data.frame(
+  Measure = c("Absolute studentized residual > 3",
+              "Leverage > 2p/n", "Cook's distance > 4/n",
+              "Absolute DFFITS > 2 sqrt(p/n)"),
+  Flagged = c(sum(diag_data$High_Studentized),
+              sum(diag_data$High_Leverage),
+              sum(diag_data$High_Cooks),
+              sum(diag_data$High_DFFITS))
+)
+knitr::kable(influence_summary,
+             caption = "Counts of observations exceeding common diagnostic guidelines")
+```
+
+```{r top-influence}
+top_influence <- diag_data[order(-diag_data$Cooks_D), ][1:10, ]
+knitr::kable(top_influence, digits = 4,
+             caption = "Ten observations with the largest Cook's distances")
+```
+
+```{r influence-plots, fig.cap="Regression diagnostic plots for unusual and influential observations."}
+par(mfrow = c(2, 2))
+plot(full_model, which = 4)
+plot(full_model, which = 5)
+plot(full_model, which = 6)
+plot(diag_data$Leverage, type = "h",
+     ylab = "Leverage", xlab = "Training row")
+abline(h = 2 * p / n, lty = 2, col = "red")
+par(mfrow = c(1, 1))
+```
+
+Studentized residuals identify observations with unusually large residuals relative to their estimated error scale. Leverage identifies unusual combinations of predictor values. Cook's distance and DFFITS summarize how strongly individual observations may affect fitted values and the fitted regression. The cutoffs used here are screening guidelines, not automatic deletion rules.
+
+```{r influence-sensitivity}
+flagged <- with(diag_data,
+                High_Studentized | High_Leverage | High_Cooks | High_DFFITS)
+if (any(flagged)) {
+  sensitivity_model <- lm(Strength ~ ., data = train[!flagged, ])
+  sensitivity_comparison <- data.frame(
+    Model = c("All training observations", "After excluding flagged observations (sensitivity only)"),
+    N = c(nrow(train), sum(!flagged)),
+    R_squared = c(summary(full_model)$r.squared,
+                  summary(sensitivity_model)$r.squared),
+    Adjusted_R_squared = c(summary(full_model)$adj.r.squared,
+                          summary(sensitivity_model)$adj.r.squared),
+    Residual_SE = c(summary(full_model)$sigma,
+                    summary(sensitivity_model)$sigma)
+  )
+  knitr::kable(sensitivity_comparison, digits = 4,
+               caption = "Sensitivity comparison; flagged observations are not automatically removed")
+} else {
+  cat("No observations exceeded the combined screening rules. The full training sample is retained.")
+}
+```
+
+The sensitivity fit is included only to show whether the model changes when screened observations are omitted. The primary analysis retains all valid observations unless a separate data-quality or substantive reason supports exclusion.
+
+# Part IV. Diagnostics II: normality, variance, and linearity
+
+```{r residual-diagnostics, fig.cap="Residual diagnostic plots for the initial OLS model."}
+par(mfrow = c(2, 2))
+plot(full_model, which = 1)
+plot(full_model, which = 2)
+plot(full_model, which = 3)
+plot(full_model, which = 5)
+par(mfrow = c(1, 1))
+```
+
+The Q-Q plot assesses whether residuals are approximately normal. The residual-versus-fitted plot is used to look for curvature and changes in spread. The scale-location plot helps assess whether residual variability is approximately constant. These plots should be interpreted together rather than relying on a single test.
+
+```{r spread-level-plot, fig.cap="Spread-level plot for assessing the relationship between fitted values and residual spread."}
+car::spreadLevelPlot(full_model, main = "Spread-level plot")
+```
+
+```{r formal-tests}
+bp_test <- lmtest::bptest(full_model)
+reset_test <- lmtest::resettest(full_model, power = 2:3, type = "fitted")
+test_table <- data.frame(
+  Test = c("Breusch-Pagan test", "Ramsey RESET test"),
+  Statistic = c(unname(bp_test$statistic), unname(reset_test$statistic)),
+  Degrees_of_freedom = c(
+    paste(unname(bp_test$parameter), collapse = ", "),
+    paste(unname(reset_test$parameter), collapse = ", ")
+  ),
+  P_value = c(bp_test$p.value, reset_test$p.value)
+)
+knitr::kable(test_table, digits = 4,
+             caption = "Tests for heteroscedasticity and functional-form concerns")
+```
+
+A small Breusch-Pagan p-value is evidence against constant error variance. A small RESET p-value can indicate possible functional-form misspecification. Neither test identifies the correct remedy by itself.
+
+## Component-plus-residual plots
+
+```{r cr-plots, fig.cap="Component-plus-residual plots for the explanatory variables."}
+car::crPlots(full_model, ask = FALSE)
+```
+
+## Heteroscedasticity-consistent standard errors
+
+If error variance is nonconstant, HC3 standard errors provide an alternative to conventional OLS standard errors while keeping the OLS coefficient estimates unchanged.
+
+```{r robust-se}
+robust_table <- lmtest::coeftest(
+  full_model,
+  vcov. = sandwich::vcovHC(full_model, type = "HC3")
+)
+
+# Build a regular data frame with one column per test statistic.
+# This avoids passing a matrix column into knitr::kable().
+robust_table_df <- data.frame(
+  Term = rownames(robust_table),
+  Estimate = as.numeric(robust_table[, 1]),
+  `HC3 Std. Error` = as.numeric(robust_table[, 2]),
+  `t value` = as.numeric(robust_table[, 3]),
+  `Pr(>|t|)` = as.numeric(robust_table[, 4]),
+  check.names = FALSE,
+  row.names = NULL
+)
+
+knitr::kable(
+  robust_table_df,
+  digits = 4,
+  caption = "OLS estimates with HC3 heteroscedasticity-consistent standard errors"
+)
+```
+
+HC3 standard errors address inference under possible heteroscedasticity; they do not correct nonlinear mean structure or omitted variables. The residual plots, RESET test, and component-plus-residual plots are used to judge whether the linear specification is adequate. Polynomial terms are investigated in Part IX.
+
+# Part V. Diagnostics III: collinearity
+
+```{r vif}
+vif_values <- car::vif(full_model)
+if (is.matrix(vif_values)) {
+  vif_table <- data.frame(Variable = rownames(vif_values), vif_values,
+                          row.names = NULL)
+} else {
+  vif_table <- data.frame(Variable = names(vif_values),
+                          VIF = as.numeric(vif_values))
+}
+knitr::kable(vif_table, digits = 3,
+             caption = "Variance inflation factors")
+```
+
+```{r condition-number}
+X <- model.matrix(full_model)[, -1, drop = FALSE]
+X_scaled <- scale(X)
+condition_number <- kappa(X_scaled, exact = TRUE)
+condition_number
+```
+
+```{r predictor-correlations}
+predictor_cor <- cor(train[, setdiff(names(train), "Strength")])
+knitr::kable(round(predictor_cor, 3),
+             caption = "Correlation matrix among explanatory variables")
+```
+
+Large absolute pairwise correlations, high VIF values, or a large condition number can indicate collinearity. Collinearity can inflate standard errors, widen confidence intervals, and make individual coefficient estimates unstable. It does not necessarily reduce predictive accuracy, but it makes individual coefficient interpretations less reliable. VIF thresholds are guidelines and should be considered alongside the research context. Predictors are not removed solely because a threshold is exceeded.
+
+# Part VI. Model selection
+
+All possible subsets of the eight predictors are considered. There are \(2^8 = 256\) candidate models, including the intercept-only model. Models are compared using adjusted R-squared, Mallows' \(C_p\), AIC, BIC, and leave-one-out cross-validation (LOOCV) based on the PRESS formula.
+
+```{r all-subsets}
+predictors <- setdiff(names(train), "Strength")
+all_subsets <- unlist(
+  lapply(0:length(predictors), function(k) {
+    if (k == 0) return(list(character(0)))
+    combn(predictors, k, simplify = FALSE)
+  }),
+  recursive = FALSE
+)
+
+sigma2_full <- sum(residuals(full_model)^2) / df.residual(full_model)
+
+model_results <- lapply(seq_along(all_subsets), function(i) {
+  vars <- all_subsets[[i]]
+  f <- if (length(vars) == 0) {
+    Strength ~ 1
+  } else {
+    reformulate(vars, response = "Strength")
+  }
+  m <- lm(f, data = train)
+  e <- residuals(m)
+  h <- hatvalues(m)
+  press <- sum((e / (1 - h))^2)
+  rss <- sum(e^2)
+  k <- length(coef(m))
+  data.frame(
+    Model_ID = i,
+    Predictors = if (length(vars) == 0) "(Intercept only)" else paste(vars, collapse = " + "),
+    Number_of_predictors = length(vars),
+    R_squared = summary(m)$r.squared,
+    Adjusted_R_squared = summary(m)$adj.r.squared,
+    Cp = rss / sigma2_full - (nrow(train) - 2 * k),
+    AIC = AIC(m),
+    BIC = BIC(m),
+    LOOCV_RMSE = sqrt(press / nrow(train))
+  )
+})
+model_table <- dplyr::bind_rows(model_results)
+```
+
+```{r selection-table}
+best_bic_id <- model_table$Model_ID[which.min(model_table$BIC)]
+best_aic_id <- model_table$Model_ID[which.min(model_table$AIC)]
+best_cv_id <- model_table$Model_ID[which.min(model_table$LOOCV_RMSE)]
+best_adj_id <- model_table$Model_ID[which.max(model_table$Adjusted_R_squared)]
+
+selection_summary <- data.frame(
+  Criterion = c("Lowest BIC", "Lowest AIC", "Lowest LOOCV RMSE", "Highest adjusted R-squared"),
+  Model_ID = c(best_bic_id, best_aic_id, best_cv_id, best_adj_id)
+) |>
+  dplyr::left_join(model_table, by = "Model_ID")
+
+knitr::kable(selection_summary, digits = 4,
+             caption = "Models preferred by different selection criteria")
+```
+
+```{r top-models}
+top_models <- model_table |>
+  dplyr::arrange(BIC) |>
+  dplyr::slice_head(n = 15)
+knitr::kable(top_models, digits = 3,
+             caption = "Fifteen candidate models with the lowest BIC")
+```
+
+The criteria reward different aspects of model performance. Adjusted R-squared measures explanatory fit while penalizing the number of predictors. AIC and BIC balance fit and complexity, with BIC applying a stronger complexity penalty in many sample-size settings. LOOCV estimates prediction error by leaving out one observation at a time. Mallows' \(C_p\) compares a candidate model's residual variation with the full model's estimated error variance. The preferred specification is not chosen using individual p-values alone.
+
+```{r selected-model}
+selected_vars <- all_subsets[[best_bic_id]]
+selected_formula <- if (length(selected_vars) == 0) {
+  Strength ~ 1
+} else {
+  reformulate(selected_vars, response = "Strength")
+}
+locked_model <- lm(selected_formula, data = train)
+selected_vars
+formula(locked_model)
+summary(locked_model)
+```
+
+For the remaining validation analysis, the BIC-selected formula is treated as locked. The validation data are not used to revise this specification.
+
+# Part VII. Bayesian model averaging
+
+BIC-based approximate posterior model probabilities are calculated across the complete candidate set. The symmetric Occam's Window retains models for which \(BIC_j - BIC_{min} \leq 6\).
+
+```{r bma}
+model_table$Delta_BIC <- model_table$BIC - min(model_table$BIC)
+model_table$BIC_weight_all <- exp(-0.5 * model_table$Delta_BIC)
+model_table$BIC_weight_all <- model_table$BIC_weight_all /
+  sum(model_table$BIC_weight_all)
+
+occam <- model_table |>
+  dplyr::filter(Delta_BIC <= 6) |>
+  dplyr::mutate(Posterior_Weight =
+                  BIC_weight_all / sum(BIC_weight_all)) |>
+  dplyr::arrange(dplyr::desc(Posterior_Weight))
+
+knitr::kable(
+  occam[, c("Model_ID", "Predictors", "BIC", "Delta_BIC", "Posterior_Weight")],
+  digits = 4, caption = "Models retained by symmetric Occam's Window"
+)
+```
+
+```{r inclusion-probabilities}
+inclusion <- data.frame(Variable = predictors, PIP = NA_real_)
+for (j in seq_along(predictors)) {
+  included <- vapply(all_subsets[occam$Model_ID],
+                     function(v) predictors[j] %in% v, logical(1))
+  inclusion$PIP[j] <- sum(occam$Posterior_Weight * included)
+}
+knitr::kable(inclusion[order(-inclusion$PIP), ], digits = 4,
+             caption = "Posterior inclusion probabilities")
+```
+
+A posterior inclusion probability (PIP) is the sum of posterior weights for retained models that contain a given predictor. Values closer to one indicate stronger support for including that predictor across the retained model set.
+
+## Model-averaged predictions
+
+```{r averaged-predictions}
+occam_models <- lapply(occam$Model_ID, function(id) {
+  vars <- all_subsets[[id]]
+  f <- if (length(vars) == 0) Strength ~ 1 else reformulate(vars, response = "Strength")
+  lm(f, data = train)
+})
+
+pred_matrix <- sapply(occam_models, predict, newdata = valid)
+if (is.null(dim(pred_matrix))) pred_matrix <- matrix(pred_matrix, ncol = 1)
+bma_prediction <- as.numeric(pred_matrix %*% occam$Posterior_Weight)
+best_prediction <- predict(locked_model, newdata = valid)
+
+prediction_comparison <- data.frame(
+  Observed = valid$Strength,
+  BMA_Prediction = bma_prediction,
+  BIC_Best_Model_Prediction = as.numeric(best_prediction)
+)
+head(prediction_comparison)
+```
+
+```{r bma-comparison}
+prediction_metrics <- function(actual, predicted) {
+  c(RMSE = sqrt(mean((actual - predicted)^2)),
+    MAE = mean(abs(actual - predicted)),
+    R2 = 1 - sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2))
+}
+bma_metrics <- rbind(
+  BMA = prediction_metrics(valid$Strength, bma_prediction),
+  Best_BIC_model = prediction_metrics(valid$Strength, best_prediction)
+)
+knitr::kable(as.data.frame(bma_metrics), digits = 4,
+             caption = "Validation prediction performance: model averaging versus best BIC model")
+```
+
+Model averaging combines predictions from several plausible models, weighted by their posterior model probabilities. The comparison shows whether this averaging improves prediction error relative to using only the single BIC-selected model.
+
+# Part VIII. Model validation
+
+The model formula was selected using the training sample and locked before evaluating predictions on the validation sample. RMSE and MAE measure prediction error in MPa. Validation R-squared compares prediction error with the variation around the validation-sample mean.
+
+```{r validation-performance}
+locked_prediction <- predict(locked_model, newdata = valid)
+validation_metrics <- prediction_metrics(valid$Strength, locked_prediction)
+knitr::kable(data.frame(
+  Metric = names(validation_metrics),
+  Value = as.numeric(validation_metrics)
+), digits = 4, caption = "Performance of the locked training-sample model on validation data")
+```
+
+```{r validation-plot, fig.cap="Observed versus predicted concrete compressive strength in the validation sample."}
+validation_plot <- data.frame(
+  Observed = valid$Strength,
+  Predicted = as.numeric(locked_prediction)
+)
+ggplot(validation_plot, aes(x = Observed, y = Predicted)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  coord_equal() +
+  theme_minimal() +
+  labs(x = "Observed strength (MPa)", y = "Predicted strength (MPa)")
+```
+
+## Independent confirmatory fit
+
+The same pre-specified formula is also fitted to the validation sample. This is a separate confirmatory parameter-estimation exercise; it does not replace the locked training model used for the prediction assessment.
+
+```{r confirmatory-fit}
+confirmatory_model <- lm(selected_formula, data = valid)
+summary(confirmatory_model)
+confint(confirmatory_model)
+```
+
+Differences between training and validation estimates may arise from sampling variation or instability in the model. Using the same observations for model selection and confirmatory inference can lead to overfitting and overly optimistic significance because the selected model has already been adapted to the data. The held-out validation sample provides a more independent check of predictive performance.
+
+# Part IX. Polynomial regression and interaction effects
+
+The exploratory plots and residual diagnostics are used to motivate checking curvature in Cement and Age. The second-order model retains all eight linear main effects and adds squared terms for Cement and Age plus their interaction. This respects the principle of marginality because both corresponding linear terms remain in the model.
+
+\[
+E(Strength \mid X) = \beta_0 + \sum_{j=1}^{8}\beta_jX_j
++ \beta_9 Cement^2 + \beta_{10} Age^2
++ \beta_{11}(Cement \times Age).
+\]
+
+```{r polynomial-models}
+linear_all <- lm(Strength ~ ., data = train)
+quadratic_model <- lm(
+  Strength ~ Cement + Slag + FlyAsh + Water + Superplasticizer +
+    CoarseAgg + FineAgg + Age +
+    I(Cement^2) + I(Age^2) + Cement:Age,
+  data = train
+)
+poly_comparison <- anova(linear_all, quadratic_model)
+knitr::kable(as.data.frame(poly_comparison),
+             digits = 4, caption = "Nested-model comparison: linear versus second-order model")
+AIC(linear_all, quadratic_model)
+BIC(linear_all, quadratic_model)
+summary(quadratic_model)
+```
+
+The nested-model F-test evaluates whether the added second-order terms jointly improve the fit relative to the full linear model. A lower AIC or BIC indicates a preferred trade-off between fit and complexity under that criterion. The terms should be interpreted jointly: with squared and interaction terms, the partial slope for Cement depends on Cement and Age, and the partial slope for Age depends on Age and Cement.
+
+```{r polynomial-slopes}
+b <- coef(quadratic_model)
+cement_slope <- function(cement, age) {
+  b["Cement"] + 2 * b["I(Cement^2)"] * cement + b["Cement:Age"] * age
+}
+age_slope <- function(cement, age) {
+  b["Age"] + 2 * b["I(Age^2)"] * age + b["Cement:Age"] * cement
+}
+mean_cement <- mean(train$Cement)
+mean_age <- mean(train$Age)
+data.frame(
+  Effect = c("Partial slope for Cement", "Partial slope for Age"),
+  At_mean_values = c(cement_slope(mean_cement, mean_age),
+                     age_slope(mean_cement, mean_age))
+) |>
+  knitr::kable(digits = 4,
+               caption = "Conditional partial slopes evaluated at the training-sample means")
+```
+
+```{r polynomial-surface, fig.cap="Predicted compressive strength surface across Cement and Age, holding other predictors at their training means."}
+surface_grid <- expand.grid(
+  Cement = seq(min(train$Cement), max(train$Cement), length.out = 50),
+  Age = seq(min(train$Age), max(train$Age), length.out = 50)
+)
+for (v in c("Slag", "FlyAsh", "Water", "Superplasticizer", "CoarseAgg", "FineAgg")) {
+  surface_grid[[v]] <- mean(train[[v]])
+}
+surface_grid$Predicted <- predict(quadratic_model, newdata = surface_grid)
+
+ggplot(surface_grid, aes(x = Cement, y = Age, fill = Predicted)) +
+  geom_raster() +
+  geom_contour(aes(z = Predicted), color = "white", alpha = 0.6) +
+  scale_fill_viridis_c(
+    name = "Predicted\\nstrength (MPa)",
+    guide = "none"
+  ) +
+  theme_minimal() +
+  labs(
+    x = "Cement (kg/m³)",
+    y = "Age (days)",
+    title = "Predicted compressive strength across Cement and Age"
+  )
+```
+
+The surface is a model-based display, not a causal claim. Other predictors are held at their training-sample means, so the plot describes the fitted relationship at those reference values. The model should be interpreted only over predictor combinations reasonably represented in the observed data.
+
+# Conclusion
+
+This analysis examined concrete compressive strength using multiple linear regression. It began with descriptive exploration and an initial OLS model, then assessed unusual observations, residual assumptions, and collinearity. Candidate models were compared using several fit and complexity criteria, and BIC-based model averaging was used to summarize uncertainty across plausible specifications. A training/validation split provided an independent assessment of predictive performance, while a second-order model investigated possible curvature and interaction between Cement and Age.
+
+The final conclusions should be completed after knitting the report and reviewing the generated numerical results and plots. In particular, report the selected predictors, the validation RMSE and MAE, whether the diagnostic evidence suggests important assumption problems, and whether the polynomial terms improve the model. Do not claim that an effect is important or that assumptions are satisfied unless the displayed results support that conclusion.
+
+# References
+
+Yeh, I.-C. (1998). *Concrete Compressive Strength* [Dataset]. UCI Machine Learning Repository. https://doi.org/10.24432/C5PK67
+
+UCI Machine Learning Repository. (n.d.). *Concrete Compressive Strength*. https://archive.ics.uci.edu/dataset/165/concrete-compressive-strength
+
+# Reproducibility information
+
+```{r session-info}
+sessionInfo()
+```
